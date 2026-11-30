@@ -18,6 +18,7 @@ import fs from 'fs';
 import fsp from 'fs/promises';
 import type { IncomingMessage } from 'http';
 import busboy from 'busboy';
+import { logger } from '../core/logger.js';
 import { UPLOAD_ROOT, STAGING_PREFIX } from './upload-paths.js';
 import { BadRequestError } from './validation.js';
 
@@ -44,6 +45,53 @@ export const DEFAULT_INGEST_LIMITS: IngestLimits = {
   maxDirs: 50000,
   maxFieldBytes: 2 * 1024 * 1024,
 };
+
+const MB = 1024 * 1024;
+/** Manifest budget per file when the file cap is raised (JSON path + quotes and comma). */
+const MANIFEST_BYTES_PER_FILE = 256;
+
+const warnedEnv = new Set<string>();
+
+/** Positive integer from the environment; a missing or invalid value keeps the default. */
+function positiveIntEnv(env: NodeJS.ProcessEnv, name: string): number | undefined {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    if (!warnedEnv.has(`${name}=${raw}`)) {
+      warnedEnv.add(`${name}=${raw}`);
+      logger.warn(`${name} must be a positive integer, got "${raw}": using the default upload cap`);
+    }
+    return undefined;
+  }
+  return value;
+}
+
+/**
+ * Upload caps of this server: DEFAULT_INGEST_LIMITS, overridden by
+ * GITNEXUS_UPLOAD_MAX_TOTAL_MB (aggregate bytes), GITNEXUS_UPLOAD_MAX_FILE_MB
+ * (per file) and GITNEXUS_UPLOAD_MAX_FILES. Parts, directories and the manifest
+ * field scale with the file count, so a larger tree is not rejected by a
+ * derived cap.
+ */
+export function resolveIngestLimits(env: NodeJS.ProcessEnv = process.env): IngestLimits {
+  const limits: IngestLimits = { ...DEFAULT_INGEST_LIMITS };
+  const totalMb = positiveIntEnv(env, 'GITNEXUS_UPLOAD_MAX_TOTAL_MB');
+  const fileMb = positiveIntEnv(env, 'GITNEXUS_UPLOAD_MAX_FILE_MB');
+  const files = positiveIntEnv(env, 'GITNEXUS_UPLOAD_MAX_FILES');
+  if (totalMb !== undefined) limits.maxTotalBytes = totalMb * MB;
+  if (fileMb !== undefined) limits.maxFileBytes = fileMb * MB;
+  if (files !== undefined) {
+    limits.maxFiles = files;
+    limits.maxParts = files + (DEFAULT_INGEST_LIMITS.maxParts - DEFAULT_INGEST_LIMITS.maxFiles);
+    limits.maxDirs = Math.max(DEFAULT_INGEST_LIMITS.maxDirs, files);
+    limits.maxFieldBytes = Math.max(
+      DEFAULT_INGEST_LIMITS.maxFieldBytes,
+      files * MANIFEST_BYTES_PER_FILE,
+    );
+  }
+  return limits;
+}
 
 const MAX_PATH_DEPTH = 64;
 const MAX_PATH_LENGTH = 4096;
@@ -156,7 +204,7 @@ export async function ingestUpload(
   limitsOverride?: Partial<IngestLimits>,
   opts: IngestOptions = {},
 ): Promise<IngestResult> {
-  const limits = { ...DEFAULT_INGEST_LIMITS, ...limitsOverride };
+  const limits = { ...resolveIngestLimits(), ...limitsOverride };
   const uploadRoot = opts.root ?? UPLOAD_ROOT;
   await fsp.mkdir(uploadRoot, { recursive: true });
   // mkdtemp creates the dir mode 0o700 (owner-only); realpath canonicalizes

@@ -7,6 +7,7 @@ import type { IncomingMessage } from 'node:http';
 import {
   resolveContainedDest,
   ingestUpload,
+  resolveIngestLimits,
   DEFAULT_INGEST_LIMITS,
 } from '../../src/server/upload-ingest.js';
 import { STAGING_PREFIX } from '../../src/server/upload-paths.js';
@@ -188,5 +189,70 @@ describe('ingestUpload', () => {
   it('exposes sane default caps', () => {
     expect(DEFAULT_INGEST_LIMITS.maxTotalBytes).toBe(250 * 1024 * 1024);
     expect(DEFAULT_INGEST_LIMITS.maxFiles).toBe(20000);
+  });
+});
+
+// ── resolveIngestLimits (deployment overrides of the upload caps) ─────────────
+
+describe('resolveIngestLimits', () => {
+  const MB = 1024 * 1024;
+
+  it('keeps the defaults without overrides', () => {
+    expect(resolveIngestLimits({})).toEqual(DEFAULT_INGEST_LIMITS);
+  });
+
+  it('raises total, per-file and file caps and scales the derived caps', () => {
+    const limits = resolveIngestLimits({
+      GITNEXUS_UPLOAD_MAX_TOTAL_MB: '4096',
+      GITNEXUS_UPLOAD_MAX_FILE_MB: '25',
+      GITNEXUS_UPLOAD_MAX_FILES: '150000',
+    });
+    expect(limits.maxTotalBytes).toBe(4096 * MB);
+    expect(limits.maxFileBytes).toBe(25 * MB);
+    expect(limits.maxFiles).toBe(150000);
+    // Room for the manifest field plus every file part.
+    expect(limits.maxParts).toBe(150100);
+    expect(limits.maxDirs).toBe(150000);
+    // A 150k-path manifest (~100 bytes per path) must fit the field cap.
+    expect(limits.maxFieldBytes).toBeGreaterThanOrEqual(150000 * 100);
+  });
+
+  it('never lowers the derived caps below the defaults', () => {
+    const limits = resolveIngestLimits({ GITNEXUS_UPLOAD_MAX_FILES: '10' });
+    expect(limits.maxFiles).toBe(10);
+    expect(limits.maxDirs).toBe(DEFAULT_INGEST_LIMITS.maxDirs);
+    expect(limits.maxFieldBytes).toBe(DEFAULT_INGEST_LIMITS.maxFieldBytes);
+  });
+
+  it.each(['0', '-5', '1.5', 'abc', ' '])('ignores the invalid value %j', (value) => {
+    expect(resolveIngestLimits({ GITNEXUS_UPLOAD_MAX_TOTAL_MB: value })).toEqual(
+      DEFAULT_INGEST_LIMITS,
+    );
+  });
+});
+
+describe('ingestUpload with deployment caps', () => {
+  let root: string;
+  let saved: string | undefined;
+  beforeEach(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-ingest-env-'));
+    saved = process.env.GITNEXUS_UPLOAD_MAX_FILES;
+  });
+  afterEach(async () => {
+    if (saved === undefined) delete process.env.GITNEXUS_UPLOAD_MAX_FILES;
+    else process.env.GITNEXUS_UPLOAD_MAX_FILES = saved;
+    await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it('applies GITNEXUS_UPLOAD_MAX_FILES to a real upload', async () => {
+    process.env.GITNEXUS_UPLOAD_MAX_FILES = '1';
+    const { body, headers } = multipart([
+      { name: 'manifest', value: JSON.stringify(['r/a.js', 'r/b.js']) },
+      { name: 'files', filename: 'blob', data: Buffer.from('a') },
+      { name: 'files', filename: 'blob', data: Buffer.from('b') },
+    ]);
+    await expect(ingestUpload(mockReq(body, headers), undefined, { root })).rejects.toMatchObject({
+      status: 413,
+    });
   });
 });
